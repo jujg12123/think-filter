@@ -1,0 +1,20 @@
+# 环境与密钥
+env
+env.*.bak
+*.key
+
+# 运行数据
+logs/
+state/
+*.log
+
+# 诊断
+probe/
+
+# 备份
+*.bak
+proxy.js
+proxy.v1.js.bak
+
+# Node
+node_modules/
