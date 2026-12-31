@@ -2,11 +2,12 @@
 # setup-named-tunnel.sh — 绑定 Cloudflare named tunnel（一次性配置）
 # 前置：CLOUDFLARE_API_TOKEN 已有 "Account > Cloudflare Tunnel > Edit" 权限
 set -u
-cd /home/dsh/think-filter || exit 1
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR" || exit 1
 
 TOKEN="${CLOUDFLARE_API_TOKEN:?请设置 CLOUDFLARE_API_TOKEN}"
-ACCOUNT="18b458b41a66a4dcf10fd6629103141d"
-ZONE="47bc800d82eeb2dd93d38f8d84c7d2df"
+ACCOUNT="${CLOUDFLARE_ACCOUNT_ID:?请设置 CLOUDFLARE_ACCOUNT_ID}"
+ZONE="${CLOUDFLARE_ZONE_ID:?请设置 CLOUDFLARE_ZONE_ID}"
 DOMAIN="${TUNNEL_DOMAIN:?请设置 TUNNEL_DOMAIN，例如 export TUNNEL_DOMAIN=api.example.com}"
 TUNNEL_NAME="think-filter"
 STAMP=$(date '+%F %T')
@@ -76,9 +77,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=dsh
-Group=dsh
-ExecStart=/home/dsh/bin/cloudflared tunnel --no-autoupdate run --token \$(cat /home/dsh/.cloudflared/think-filter.token)
+User=${TUNNEL_USER:-$(id -un)}
+Group=${TUNNEL_GROUP:-$(id -gn)}
+ExecStart=${CLOUDFLARED_BIN:-$(command -v cloudflared || echo /usr/local/bin/cloudflared)} tunnel --no-autoupdate run --token \$(cat $HOME/.cloudflared/think-filter.token)
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

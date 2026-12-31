@@ -9,7 +9,8 @@
 #   ./tunnel-url.sh          打印当前域名
 #   ./tunnel-url.sh --write  打印并写入 state/tunnel-url.txt
 set -u
-cd /home/dsh/think-filter || exit 1
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR" || exit 1
 mkdir -p state
 
 # 从 systemd journal 里抓最近一次启动的域名

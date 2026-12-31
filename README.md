@@ -19,11 +19,12 @@
 
 | 形态 | 例子 |
 |---|---|
-| 西文标签 | `<thinking>` `<reasoning>` `<analysis>` `<scratchpad>` `<summary>` …（30+ 名字） |
+| 西文标签 | `<thinking>` `<reasoning>` `<analysis>` `<scratchpad>` …（30+ 名字；`summary` 改为通过 `EXTRA_THINK_TAGS=summary` 按需开启） |
 | 中文标签 | `<思考>` `<推理过程>` `<思维链>` `<深度思考>` `<内心独白>` … |
 | 命名空间 | `<antml:thinking>` `<ds:thinking>` `<internal:reasoning>` |
 | 代码围栏 | ```` ```thinking … ``` ```` |
-| 中文方括号 | `[思考]` `【推理过程】` `［思考］` |
+| 中文方括号 | `[思考]` `【推理过程】` `【推理】` `［思考］`（支持 `【/思考】` 与 `【思考结束】` 等闭合形式） |
+| 全角尖括号 | `＜think＞…＜/think＞`（仅对已识别思考标签局部归一化，不误改正常 `a＜b` 文本） |
 | **代码块里藏思考** | ```` ```xml\n<thinking>…</thinking>\n``` ```` 也能识别并提取 |
 | reasoning 通道清洗 | 上游把 `<thinking>` 直接放进 `reasoning_content` 时，剥掉标签壳 |
 
@@ -105,12 +106,12 @@ curl http://127.0.0.1:8798/health
 | `AUTH_TOKEN` | 空 | 本代理鉴权 token（设了则下游必须带） |
 | `MAX_BODY` | `67108864` | 请求体上限（字节） |
 | `REQ_TIMEOUT` | `600000` | 上游请求超时（毫秒） |
-| `UNCLOSED` | `reasoning` | 未闭合思考块归属：`reasoning` / `content` |
+| `UNCLOSED` | `reasoning` | 未闭合思考块归属：`reasoning` / `content`（`content` 模式带 64KB 安全缓冲，超限转回 `reasoning` 防 OOM） |
 | `TOOLTEXT` | `on` | 工具调用文字还原开关 |
 | `FLATTEN_TOOL_IDS` | `on` | 允许把非上游 tool id 展平成文本（400 兜底用） |
 | `PRE_FLATTEN` | `off` | 请求前就展平（旧行为）。默认关：先原样发，上游 400 再展平 |
 | `RETRY_FLATTEN` | `on` | 上游 400 时强制展平重试一次（内容审核类 400 自动跳过） |
-| `EXTRA_THINK_TAGS` | 空 | 追加思考标签名，逗号分隔 |
+| `EXTRA_THINK_TAGS` | 空 | 追加思考标签名（逗号分隔，仅允许字母/数字/`_`/`-`/中文）。高误伤通用词（`summary,analysis,assessment,evaluation,critique,analysis_summary,分析,评估,反思,思路`）已移出默认集合，可按需通过本变量开启 |
 | `REPEAT_GUARD` | `on` | 退化循环闸门 |
 | `REPEAT_MAX` | `24` | 同一 64 字节片段重复多少次判为退化 |
 | `MAX_OUTPUT_BYTES` | `8388608` | 单响应输出上限，超了收尾 |
@@ -124,6 +125,12 @@ curl http://127.0.0.1:8798/health
 | `TOOL_RESULT_MAX` | `6000` | 工具结果展平为文本的最大字符数（防模型把大段结果抄进思考） |
 | `SHUTDOWN_TIMEOUT_MS` | `60000` | 优雅关闭等待在途请求上限 |
 | `LOG_DIR` | 空 | 填目录则落盘请求/响应样本（诊断用） |
+| `LOG_FORMAT` | `json` | 日志格式：`json`（单行结构化含 `req_id`） / `text` |
+| `TAP_MAX_PENDING` | `64` | `LOG_DIR` 异步写盘队列上限（超限丢弃并计入 `tapDropped`） |
+| `MAX_UNCLOSED_BUF` | `65536` | `UNCLOSED=content` 模式下未闭合思考缓冲上限（字符） |
+| `CB_ENABLED` | `on` | 上游轻量熔断器开关 |
+| `CB_THRESHOLD` | `10` | 连续失败触发熔断的阈值 |
+| `CB_RESET_MS` | `30000` | 熔断打开后进入半开探测的冷却时间（ms） |
 
 ---
 
@@ -171,6 +178,8 @@ lib/
 selftest.js            chat 链路回归
 selftest_responses.js  responses 链路回归
 selftest_retry.js      重试策略单测
+selftest_fixes.js      P0/P1/P2 修复与边界回归单测（零外部 fixture 依赖）
+selftest_perf.js       性能/长连接/解压/熔断/可观测性单测
 test.sh                一键测试
 env.example            环境变量模板
 ```
@@ -182,6 +191,24 @@ env.example            环境变量模板
 - **已向客户端吐出正文/工具调用后**的上游断流：无法透明重试（重试会重复内容），只下发 `STREAM_CLOSED` 错误块，由下游自行处理
 - `reasoning` 通道默认只清洗"思考标签壳 + 调用结构标签壳"，模型思考内容本身原样保留
 - 展平（`PRE_FLATTEN=on`）后历史会包含 `[工具结果]` 文本，长会话会膨胀上下文；默认探测模式无此问题
+
+---
+
+## 接入 AstrBot（独立反向代理模式）
+
+本项目保持为零依赖 Node.js 独立反向代理，无需转为 AstrBot 插件：
+
+1. 启动 `node proxy2.js`（可设置 `AUTH_TOKEN`、`UPSTREAM_BASE`、`UPSTREAM_KEY`）。
+2. 在 AstrBot 后台的 **服务提供商 → 自定义 OpenAI 兼容接口** 中：
+   - **API Base URL** 填写 `http://127.0.0.1:8798/v1`（或你的内网/隧道地址）
+   - **API Key** 填写本代理的 `AUTH_TOKEN`（若未设置 `AUTH_TOKEN` 可填任意非空占位符；若未设置 `UPSTREAM_KEY` 且设置了 `AUTH_TOKEN`，代理会自动剥离 `AUTH_TOKEN`，避免泄露给上游）
+3. 隧道部署脚本 `setup-named-tunnel.sh` 需通过环境变量传入 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_ZONE_ID` 与 `TUNNEL_DOMAIN`。
+
+## 近期修复摘要
+
+- **安全与数据完整性（P0）**：`AUTH_TOKEN` 改用 `crypto.timingSafeEqual` 校验且不再泄露给上游；多模态 `content` 数组在 `transformMessage` 与 `normalizeMessages` 中完整保留 `image_url` 等非文本分片；`ChoiceState` 杜绝上游与合成 `tool_calls` 的 `index` 冲突；`ResponsesSession.pendingFc` 升级为 `Map` 支持并发/交错 `function_call`。
+- **解析与配置（P1）**：`ThinkSplitter` 真正启用 `openTags` 栈处理嵌套与异名闭标签、保留行内未配对闭标签、修复 `codeBlockThink` 对后续代码块的影响并对齐流式/非流式行为；补齐中文方括号 `【推理过程】`/`【思维链】`/`【深度思考】`；支持 64KB 有界缓冲的 `UNCLOSED=content`；数值型环境变量统一做正整数合法性校验。
+- **性能与工程卫生（P2）**：`tooltext.js` 修复 `isPotentialPrefix` 大小写与重复判断，并为全文正则加长度保护；`proxy2.js` 的 `tap()` 改为异步写入、`transformResponseWithMeta()` 替代双重 `JSON.stringify`、补齐 `st.end()` 工具调用统计；`guard.js` 对齐 UTF-8 字节计数；清理脚本硬编码路径与 Cloudflare ID；新增 `selftest_fixes.js`。
 
 ---
 

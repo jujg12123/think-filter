@@ -9,7 +9,9 @@
 #   ./swap-to-v2.sh            切到 v2（默认）
 #   ./swap-to-v2.sh v1         切回 v1
 set -u
-cd /home/dsh/think-filter || exit 1
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR" || exit 1
+NODE_BIN="${NODE_BIN:-$(command -v node)}"
 mkdir -p logs
 
 TARGET="${1:-v2}"
@@ -25,7 +27,7 @@ SVC=think-filter.service
 echo "[$STAMP] === swap 开始 → $ENTRY ===" >> logs/swap.log
 
 # 1) 改 ExecStart（幂等）
-sudo sed -i "s|ExecStart=/opt/node22/bin/node /home/dsh/think-filter/proxy[0-9]*\.js|ExecStart=/opt/node22/bin/node /home/dsh/think-filter/${ENTRY}|" \
+sudo sed -i "s|ExecStart=.*think-filter/proxy[0-9]*\.js|ExecStart=${NODE_BIN} ${SCRIPT_DIR}/${ENTRY}|" \
   /etc/systemd/system/${SVC}
 sudo systemctl daemon-reload
 

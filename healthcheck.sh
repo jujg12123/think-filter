@@ -3,7 +3,8 @@
 # 用法: ./healthcheck.sh           单次探测，结果写入 state/upstream-health.log
 # crontab: */5 * * * * cd /home/dsh/think-filter && ./healthcheck.sh >> /dev/null 2>&1
 set -u
-cd /home/dsh/think-filter || exit 1
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR" || exit 1
 mkdir -p state
 
 # 载入配置
@@ -14,6 +15,7 @@ set +a
 
 K="${UPSTREAM_KEY:-}"
 BASE="${UPSTREAM_BASE:-http://127.0.0.1:8798/v1}"
+MODEL="${HEALTHCHECK_MODEL:-deepseek-v4.1-flash}"
 STAMP=$(date '+%F %T')
 LOG=state/upstream-health.log
 
@@ -26,7 +28,7 @@ if [ "$HTTP_CODE" = "200" ]; then
   # 再测一个最小 chat（能反映推理后端是否正常）
   CHAT_CODE=$(curl -s -o /tmp/tf-hc2.json -w "%{http_code}" -m 45 \
     -H "Authorization: Bearer $K" -H "Content-Type: application/json" \
-    -d '{"model":"deepseek-v4.1-flash","max_tokens":8,"messages":[{"role":"user","content":"ok"}]}' \
+    -d "{\"model\":\"$MODEL\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}]}" \
     "$BASE/chat/completions" 2>/dev/null)
   if [ "$CHAT_CODE" = "200" ]; then
     echo "$STAMP UP ok (models=200 chat=200)" >> "$LOG"

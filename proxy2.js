@@ -25,21 +25,23 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const zlib = require('zlib');
 const { URL } = require('url');
 const { StringDecoder } = require('string_decoder');
 
-const { transformResponse, ChoiceState } = require('./lib/transform');
-const { normalizeMessages, normalizeResponsesInput, flattenToolsForResponses, allowedToolsOf } = require('./lib/history');
+const { transformResponseWithMeta, ChoiceState } = require('./lib/transform');
+const { normalizeMessages, normalizeResponsesInput, flattenToolsForResponses, allowedToolsOf, parsePositiveInt } = require('./lib/history');
 const { ResponsesSession, transformResponseObject } = require('./lib/responses');
 const { makePolicy, classifyHttpFailure, classifyTransportError, classifyMessage, localDelay, isEmptyNonStreamBody } = require('./lib/retry');
 
 const HOST = process.env.HOST || '127.0.0.1';
-const PORT = parseInt(process.env.PORT || '8798', 10);
+const PORT = parsePositiveInt(process.env.PORT, 8798);
 const UPSTREAM_BASE = process.env.UPSTREAM_BASE || 'https://api.example.com/v1';
 const UPSTREAM_KEY = process.env.UPSTREAM_KEY || '';
 const AUTH_TOKEN = process.env.AUTH_TOKEN || '';
-const MAX_BODY = parseInt(process.env.MAX_BODY || String(64 * 1024 * 1024), 10);
-const REQ_TIMEOUT = parseInt(process.env.REQ_TIMEOUT || '600000', 10);
+const MAX_BODY = parsePositiveInt(process.env.MAX_BODY, 64 * 1024 * 1024);
+const REQ_TIMEOUT = parsePositiveInt(process.env.REQ_TIMEOUT, 600000);
 
 const UNCLOSED = process.env.UNCLOSED || 'reasoning';
 const TOOLTEXT = (process.env.TOOLTEXT || 'on') !== 'off';
@@ -64,12 +66,103 @@ const RETRY_POLICY = makePolicy({
 });
 // 退化循环闸门：上游模型偶尔会无限重复同一串 token（实测见过单次 4.6MB / 8 分 40 秒）
 const REPEAT_GUARD = (process.env.REPEAT_GUARD || 'on') !== 'off';
-const REPEAT_MAX = parseInt(process.env.REPEAT_MAX || '24', 10);
-const MAX_OUTPUT_BYTES = parseInt(process.env.MAX_OUTPUT_BYTES || String(8 * 1024 * 1024), 10);
+const REPEAT_MAX = parsePositiveInt(process.env.REPEAT_MAX, 24);
+const MAX_OUTPUT_BYTES = parsePositiveInt(process.env.MAX_OUTPUT_BYTES, 8 * 1024 * 1024);
+const SSE_RETRY = parsePositiveInt(process.env.SSE_RETRY, 3);
+const SHUTDOWN_TIMEOUT_MS = parsePositiveInt(process.env.SHUTDOWN_TIMEOUT_MS, 60000);
 const LOG_DIR = process.env.LOG_DIR || '';
+const LOG_FORMAT = (process.env.LOG_FORMAT || 'json').toLowerCase() === 'text' ? 'text' : 'json';
+const TAP_MAX_PENDING = parsePositiveInt(process.env.TAP_MAX_PENDING, 64);
+const CB_ENABLED = (process.env.CB_ENABLED || 'on') !== 'off';
+const CB_THRESHOLD = parsePositiveInt(process.env.CB_THRESHOLD, 10);
+const CB_RESET_MS = parsePositiveInt(process.env.CB_RESET_MS, 30000);
 
-const base = new URL(UPSTREAM_BASE);
+// 启动期配置校验：非法配置立即清晰报错退出，而非静默回退或抛原始栈
+let base;
+try {
+  base = new URL(UPSTREAM_BASE);
+  if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+    throw new Error(`unsupported protocol "${base.protocol}" (expected http: or https:)`);
+  }
+} catch (err) {
+  console.error(`[think-filter] invalid UPSTREAM_BASE="${UPSTREAM_BASE}": ${err && err.message}`);
+  process.exit(1);
+}
+if (UNCLOSED !== 'reasoning' && UNCLOSED !== 'content') {
+  console.error(`[think-filter] invalid UNCLOSED="${UNCLOSED}" (expected "reasoning" or "content")`);
+  process.exit(1);
+}
 const basePath = base.pathname.replace(/\/+$/, '');
+
+// 复用长连接池，避免每次请求/重试重复 TCP + TLS 握手
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16, timeout: 60000 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16, timeout: 60000 });
+
+// 结构化日志（LOG_FORMAT=json|text）
+let reqSeq = 0;
+function nextReqId() {
+  reqSeq = (reqSeq + 1) % 1e9;
+  return reqSeq.toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+}
+function logEvent(level, event, fields) {
+  if (LOG_FORMAT === 'json') {
+    const rec = Object.assign({ ts: new Date().toISOString(), level, event }, fields || {});
+    const line = JSON.stringify(rec);
+    if (level === 'error') console.error(line);
+    else console.log(line);
+    return;
+  }
+  const kv = fields ? Object.entries(fields).map(([k, v]) => `${k}=${v}`).join(' ') : '';
+  const msg = `[${event}] ${kv}`;
+  if (level === 'error') console.error(msg);
+  else console.log(msg);
+}
+
+// 滚动 512 样本 TTFT 环形缓冲区（零依赖实时计算 p50/p95/p99）
+const TTFT_CAP = 512;
+const ttftSamples = new Array(TTFT_CAP);
+let ttftPos = 0;
+let ttftCount = 0;
+function recordTTFT(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return;
+  ttftSamples[ttftPos] = ms;
+  ttftPos = (ttftPos + 1) % TTFT_CAP;
+  if (ttftCount < TTFT_CAP) ttftCount++;
+}
+function ttftPercentiles() {
+  if (ttftCount === 0) return { count: 0, p50: null, p95: null, p99: null };
+  const arr = ttftSamples.slice(0, ttftCount).sort((a, b) => a - b);
+  const pick = (p) => arr[Math.min(arr.length - 1, Math.max(0, Math.ceil(arr.length * p) - 1))];
+  return { count: ttftCount, p50: pick(0.5), p95: pick(0.95), p99: pick(0.99) };
+}
+
+// 轻量上游熔断器（closed -> open -> half_open -> closed）
+const circuit = {
+  state: 'closed',
+  failures: 0,
+  openedAt: 0,
+  onSuccess() {
+    this.failures = 0;
+    this.state = 'closed';
+  },
+  onFailure() {
+    if (!CB_ENABLED) return;
+    this.failures++;
+    if (this.state === 'half_open' || this.failures >= CB_THRESHOLD) {
+      this.state = 'open';
+      this.openedAt = Date.now();
+    }
+  },
+  canPass() {
+    if (!CB_ENABLED) return true;
+    if (this.state === 'closed') return true;
+    if (this.state === 'open' && Date.now() - this.openedAt >= CB_RESET_MS) {
+      this.state = 'half_open';
+      return true;
+    }
+    return this.state === 'half_open';
+  },
+};
 
 const stats = {
   started: Date.now(),
@@ -86,6 +179,7 @@ const stats = {
   guardTripped: 0,
   toolsFlattened: 0,
   streamClosed: 0,
+  tapDropped: 0,
 };
 
 function bump(k, n) {
@@ -162,44 +256,106 @@ function upstreamHeaders(req) {
   delete headers.connection;
   headers['accept-encoding'] = 'identity';
   if (UPSTREAM_KEY) headers.authorization = 'Bearer ' + UPSTREAM_KEY;
+  else if (AUTH_TOKEN) delete headers.authorization; // 防止将本代理的 AUTH_TOKEN 泄露给上游
   return headers;
 }
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+function safeTokenEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isAuthorized(req) {
+  if (!AUTH_TOKEN) return true;
+  return safeTokenEqual(req.headers.authorization || '', 'Bearer ' + AUTH_TOKEN);
+}
+
+let logDirReady = null;
+let tapPending = 0;
 function tap(name, data) {
   if (!LOG_DIR) return;
+  if (tapPending >= TAP_MAX_PENDING) {
+    bump('tapDropped');
+    return;
+  }
   try {
-    fs.mkdirSync(LOG_DIR, { recursive: true });
+    if (!logDirReady) logDirReady = fs.promises.mkdir(LOG_DIR, { recursive: true });
     const f = path.join(LOG_DIR, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${name}.txt`);
-    fs.writeFileSync(f, typeof data === 'string' ? data : JSON.stringify(data, null, 2));
+    const payload = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    tapPending++;
+    logDirReady
+      .then(() => fs.promises.writeFile(f, payload))
+      .catch(() => {})
+      .finally(() => { tapPending--; });
   } catch (_) { /* 诊断失败不影响主流程 */ }
 }
 
 /** 发一次上游请求，返回 {status, headers, body(Buffer)|stream} */
+function maybeDecompressStream(upRes, headers) {
+  const enc = String((headers && headers['content-encoding']) || '').trim().toLowerCase();
+  if (!enc || enc === 'identity') return { stream: upRes, headers, decompressed: false };
+  let decStream = null;
+  if (enc === 'gzip' || enc === 'x-gzip') decStream = zlib.createGunzip();
+  else if (enc === 'br' && typeof zlib.createBrotliDecompress === 'function') decStream = zlib.createBrotliDecompress();
+  else if (enc === 'deflate') decStream = zlib.createInflate();
+  if (!decStream) return { stream: upRes, headers, decompressed: false };
+  const cleanHeaders = Object.assign({}, headers);
+  delete cleanHeaders['content-encoding'];
+  delete cleanHeaders['content-length'];
+  upRes.on('error', (err) => decStream.destroy(err));
+  upRes.pipe(decStream);
+  return { stream: decStream, headers: cleanHeaders, decompressed: true };
+}
+
+function writeWithBackpressure(res, getUpStream, payload) {
+  if (res.writableEnded || res.destroyed) return;
+  const ok = res.write(payload);
+  if (!ok) {
+    const strm = typeof getUpStream === 'function' ? getUpStream() : null;
+    if (strm && typeof strm.pause === 'function') {
+      strm.pause();
+      const onDrain = () => {
+        if (strm && typeof strm.resume === 'function' && !strm.destroyed) strm.resume();
+      };
+      res.once('drain', onDrain);
+      res.once('close', () => res.removeListener('drain', onDrain));
+    }
+  }
+}
+
 function callUpstream(target, method, headers, body, opts) {
   return new Promise((resolve, reject) => {
-    const transport = target.protocol === 'https:' ? https : http;
-    const up = transport.request({
+    const isHttps = target.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const reqOpts = {
       protocol: target.protocol,
       hostname: target.hostname,
-      port: target.port || (target.protocol === 'https:' ? 443 : 80),
+      port: target.port || (isHttps ? 443 : 80),
       path: target.pathname + target.search,
       method,
       headers,
-    }, (upRes) => {
+      agent: isHttps ? httpsAgent : httpAgent,
+    };
+    if (opts && opts.signal) reqOpts.signal = opts.signal;
+    const up = transport.request(reqOpts, (rawUpRes) => {
+      const dec = maybeDecompressStream(rawUpRes, rawUpRes.headers);
       if (opts && opts.stream) {
-        resolve({ status: upRes.statusCode || 502, headers: upRes.headers, upRes });
+        resolve({ status: rawUpRes.statusCode || 502, headers: dec.headers, upRes: dec.stream, rawUpRes });
         return;
       }
       const chunks = [];
-      upRes.on('data', (c) => chunks.push(c));
-      upRes.on('end', () => resolve({
-        status: upRes.statusCode || 502,
-        headers: upRes.headers,
+      dec.stream.on('data', (c) => chunks.push(c));
+      dec.stream.on('end', () => resolve({
+        status: rawUpRes.statusCode || 502,
+        headers: dec.headers,
         body: Buffer.concat(chunks),
       }));
-      upRes.on('error', reject);
+      dec.stream.on('error', reject);
     });
     up.setTimeout(REQ_TIMEOUT, () => up.destroy(new Error('upstream timeout')));
     up.on('error', reject);
@@ -209,7 +365,9 @@ function callUpstream(target, method, headers, body, opts) {
 
 const server = http.createServer(async (req, res) => {
   const started = Date.now();
+  const reqId = nextReqId();
   const pathname = new URL(req.url, 'http://localhost').pathname;
+  res.setHeader('X-Request-Id', reqId);
   bump('requests');
 
   if (shuttingDown) {
@@ -230,7 +388,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/health' || pathname === '/stats') {
     // 这两个端点原本在鉴权之前返回，等于把上游地址和流量统计公开出去
     // （只绑 127.0.0.1 时是内网泄露，一旦 HOST 改 0.0.0.0 或经网关透传就对外）。
-    const authorized = !AUTH_TOKEN || (req.headers.authorization || '') === 'Bearer ' + AUTH_TOKEN;
+    const authorized = isAuthorized(req);
     if (pathname === '/stats' && !authorized) {
       sendJSON(res, 401, { error: { message: 'invalid proxy auth token', type: 'invalid_request_error' } });
       return;
@@ -239,18 +397,23 @@ const server = http.createServer(async (req, res) => {
     if (authorized) {
       body.upstream = base.origin + basePath;
       body.upstream_key_configured = Boolean(UPSTREAM_KEY);
-      body.options = { unclosed: UNCLOSED, tooltext: TOOLTEXT, flatten_tool_ids: FLATTEN_TOOL_IDS, retry_flatten: RETRY_FLATTEN, pre_flatten: PRE_FLATTEN, retry_max: RETRY_POLICY.maxRetries, retry_initial_ms: RETRY_POLICY.initialDelayMs, retry_max_ms: RETRY_POLICY.maxDelayMs };
-      body.stats = Object.assign({}, stats, { uptime_s: Math.floor((Date.now() - stats.started) / 1000) });
+      body.options = { unclosed: UNCLOSED, tooltext: TOOLTEXT, flatten_tool_ids: FLATTEN_TOOL_IDS, retry_flatten: RETRY_FLATTEN, pre_flatten: PRE_FLATTEN, retry_max: RETRY_POLICY.maxRetries, retry_initial_ms: RETRY_POLICY.initialDelayMs, retry_max_ms: RETRY_POLICY.maxDelayMs, log_format: LOG_FORMAT, cb_enabled: CB_ENABLED, cb_threshold: CB_THRESHOLD, cb_reset_ms: CB_RESET_MS };
+      const errRate = stats.chatRequests > 0 ? Number((stats.upstreamErrors / stats.chatRequests).toFixed(4)) : 0;
+      body.stats = Object.assign({}, stats, {
+        uptime_s: Math.floor((Date.now() - stats.started) / 1000),
+        activeRequests,
+        circuitState: circuit.state,
+        upstreamErrorRate: errRate,
+        ttft: ttftPercentiles(),
+      });
     }
     sendJSON(res, 200, body);
     return;
   }
 
-  if (AUTH_TOKEN) {
-    if ((req.headers.authorization || '') !== 'Bearer ' + AUTH_TOKEN) {
-      sendJSON(res, 401, { error: { message: 'invalid proxy auth token', type: 'invalid_request_error' } });
-      return;
-    }
+  if (!isAuthorized(req)) {
+    sendJSON(res, 401, { error: { message: 'invalid proxy auth token', type: 'invalid_request_error' } });
+    return;
   }
 
   let body;
@@ -320,15 +483,32 @@ const server = http.createServer(async (req, res) => {
     tap('req', parsed);
   }
 
+  if (!circuit.canPass()) {
+    bump('upstreamErrors');
+    logEvent('warn', 'circuit_open', { req_id: reqId, path: pathname, state: circuit.state });
+    sendJSON(res, 503, { error: { message: 'upstream circuit breaker open, retry shortly', type: 'server_error', code: 'circuit_open' } });
+    return;
+  }
+
   const target = targetFor(req.url);
+  const abortCtrl = new AbortController();
   let clientGone = false;
-  res.on('close', () => { clientGone = true; });
+  let activeUpStream = null;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientGone = true;
+      abortCtrl.abort();
+      if (activeUpStream && typeof activeUpStream.destroy === 'function') {
+        try { activeUpStream.destroy(); } catch (_) {}
+      }
+    }
+  });
 
   // 一律用"活流"方式打上游：
   //   2xx -> 拿到 status 后立刻开始转发，流式不会被缓冲破坏
   //   4xx -> body 很小，读完再决定要不要展平重试
   async function openUpstream(payload) {
-    return callUpstream(target, req.method, upstreamHeaders(req), payload, { stream: true });
+    return callUpstream(target, req.method, upstreamHeaders(req), payload, { stream: true, signal: abortCtrl.signal });
   }
 
   function drainStream(upRes) {
@@ -382,6 +562,7 @@ const server = http.createServer(async (req, res) => {
         if (!(await waitUnlessClientGone(waitMs))) { up = null; upErr = new Error('client disconnected'); break; }
         continue;
       }
+      if (!clientGone) circuit.onFailure();
       upErr = err;
       break;
     }
@@ -404,6 +585,8 @@ const server = http.createServer(async (req, res) => {
           continue;
         }
       }
+      circuit.onSuccess();
+      activeUpStream = resUp.upRes;
       up = resUp;
       break;
     }
@@ -444,6 +627,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 不可重试，或重试次数用尽：把这次响应原样交给下游
+    if (st >= 500 || st === 429 || st === 408) circuit.onFailure();
+    activeUpStream = resUp.upRes;
     up = resUp;
     break;
   }
@@ -517,9 +702,10 @@ const server = http.createServer(async (req, res) => {
       let chunk = '';
       if (t) chunk += 'event: ' + t + '\n';
       chunk += 'data: ' + JSON.stringify(ev) + '\n\n';
-      if (firstOut === null) firstOut = Date.now() - started;
-      outBytes += Buffer.byteLength(chunk);
-      res.write(chunk);
+      if (firstOut === null) { firstOut = Date.now() - started; recordTTFT(firstOut); }
+      const bufChunk = Buffer.from(chunk, 'utf8');
+      outBytes += bufChunk.length;
+      writeWithBackpressure(res, () => up.upRes, bufChunk);
     };
 
     let respGuarded = false;
@@ -576,12 +762,14 @@ const server = http.createServer(async (req, res) => {
 
     up.upRes.on('data', (chunk) => {
       rbuf += dec.write(chunk);
+      let start = 0;
       let idx;
-      while (!rdone && (idx = rbuf.indexOf('\n')) >= 0) {
-        const line = rbuf.slice(0, idx);
-        rbuf = rbuf.slice(idx + 1);
+      while (!rdone && (idx = rbuf.indexOf('\n', start)) >= 0) {
+        const line = rbuf.slice(start, idx);
+        start = idx + 1;
         handleRespLine(line);
       }
+      if (start > 0) rbuf = rbuf.slice(start);
     });
     const finishRespPrematurely = (reason) => {
       if (rdone || respTerminal) return;
@@ -608,7 +796,6 @@ const server = http.createServer(async (req, res) => {
       else finishResp();
     });
     up.upRes.on('error', (err) => finishRespPrematurely('transport: ' + (err && err.message)));
-    res.on('close', () => { if (!res.writableEnded) { try { up.upRes.destroy(); } catch (_) {} } });
     return;
   }
 
@@ -635,7 +822,6 @@ const server = http.createServer(async (req, res) => {
         console.log(`[timing] ${pathname} ${status} stream=1 up=${tUpHeaders}ms first=${tFirstUp === null ? -1 : tFirstUp}ms end=${Date.now() - started}ms bytes=${bytes} buffered=0`);
       });
       up.upRes.on('error', () => { try { res.end(); } catch (_) {} });
-      res.on('close', () => { try { up.upRes.destroy(); } catch (_) {} });
       return;
     }
 
@@ -655,16 +841,12 @@ const server = http.createServer(async (req, res) => {
       res.end(bufBody);
       return;
     }
-    const before = JSON.stringify(obj);
-    transformResponse(obj, ctx);
-    const after = JSON.stringify(obj);
-    if (after !== before) {
-      if (after.includes('reasoning_content')) bump('thinkingMoved');
-      if (after.includes('call_tf_')) bump('toolCallsRecovered');
-    }
+    const meta = transformResponseWithMeta(obj, ctx);
+    if (meta.thinkingMoved) bump('thinkingMoved', meta.thinkingMoved);
+    if (meta.callsRecovered) bump('toolCallsRecovered', meta.callsRecovered);
     tap('resp', obj);
     sendJSON(res, status, obj);
-    console.log(`[timing] ${pathname} ${status} stream=0 up=${tUpHeaders}ms first=${tFirstUp === null ? -1 : tFirstUp}ms end=${Date.now() - started}ms bytes=${bufBody.length} buffered=1 xform=${after !== before ? 1 : 0}`);
+    logEvent('info', 'timing', { req_id: reqId, path: pathname, status, stream: 0, up_ms: tUpHeaders, first_up_ms: tFirstUp === null ? -1 : tFirstUp, end_ms: Date.now() - started, bytes: bufBody.length, xform: meta.changed ? 1 : 0 });
     return;
   }
 
@@ -686,7 +868,6 @@ const server = http.createServer(async (req, res) => {
   // 流内重试：上游偶尔只吐 reasoning 不吐正文（网关回 "The model returned
   // reasoning without an answer."）。DSH 收到这种"只有思考"的收尾就停在半截。
   // 只要还没向客户端发过任何正文/工具调用，就在代理内部重新打一次上游。
-  const SSE_RETRY = parseInt(process.env.SSE_RETRY || '3', 10);
 
   let finalDone = false;          // 整个 SSE 响应已收尾（写过 [DONE]）
   let sseAttempts = 0;            // 用掉的重试次数
@@ -730,13 +911,14 @@ const server = http.createServer(async (req, res) => {
       choices: [{ index, delta, finish_reason: finish === undefined ? null : finish }],
     };
     const line = 'data: ' + JSON.stringify(chunk) + '\n\n';
-    if (tFirstClient === null) tFirstClient = Date.now() - started;
+    if (tFirstClient === null) { tFirstClient = Date.now() - started; recordTTFT(tFirstClient); }
     if (delta && ((typeof delta.content === 'string' && delta.content.trim().length > 0)
       || (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0))) {
       answerSent = true;
     }
-    outBytes += Buffer.byteLength(line);
-    res.write(line);
+    const lineBuf = Buffer.from(line, 'utf8');
+    outBytes += lineBuf.length;
+    writeWithBackpressure(res, () => currentUp, lineBuf);
   }
 
   function writeErrorChunk(message, code) {
@@ -839,7 +1021,17 @@ const server = http.createServer(async (req, res) => {
       if (choice.finish_reason) {
         let tail = [];
         try { tail = st.end(); } catch (_) { tail = []; }
-        for (const d of tail) writeChunk(index, d, null);
+        for (const d of tail) {
+          writeChunk(index, d, null);
+          if (Array.isArray(d.tool_calls)) {
+            for (const tc of d.tool_calls) {
+              if (tc && tc.id && !seenToolIds.has(tc.id)) {
+                seenToolIds.add(tc.id);
+                bump('toolCallsRecovered');
+              }
+            }
+          }
+        }
         const fr = choice.finish_reason;
         // stop 了但只有思考没有正文 => 同样按上游失败处理，重试
         if (!answerSent && fr === 'stop' && sseAttempts < SSE_RETRY && !clientGone) {
@@ -862,7 +1054,17 @@ const server = http.createServer(async (req, res) => {
     for (const [index, st] of states.entries()) {
       let tail = [];
       try { tail = st.end(); } catch (_) { tail = []; }
-      for (const d of tail) writeChunk(index, d, null);
+      for (const d of tail) {
+        writeChunk(index, d, null);
+        if (Array.isArray(d.tool_calls)) {
+          for (const tc of d.tool_calls) {
+            if (tc && tc.id && !seenToolIds.has(tc.id)) {
+              seenToolIds.add(tc.id);
+              bump('toolCallsRecovered');
+            }
+          }
+        }
+      }
     }
     res.write('data: [DONE]\n\n');
     res.end();
@@ -871,7 +1073,7 @@ const server = http.createServer(async (req, res) => {
       gateHoldMax = Math.max(gateHoldMax, Date.now() - gateHoldStart);
       gateHoldStart = null;
     }
-    console.log(`[timing] ${pathname} ${status} stream=1 up=${tUpHeaders}ms first=${tFirstUp === null ? -1 : tFirstUp}ms firstOut=${tFirstClient === null ? -1 : tFirstClient}ms end=${Date.now() - started}ms bytes=${outBytes} gateHold=${gateHoldMax}ms sseRetries=${sseAttempts}`);
+    logEvent('info', 'timing', { req_id: reqId, path: pathname, status, stream: 1, up_ms: tUpHeaders, first_up_ms: tFirstUp === null ? -1 : tFirstUp, ttft_ms: tFirstClient === null ? -1 : tFirstClient, end_ms: Date.now() - started, bytes: outBytes, gate_hold_ms: gateHoldMax, sse_retries: sseAttempts });
   }
 
   function handleLine(line) {
@@ -930,6 +1132,7 @@ const server = http.createServer(async (req, res) => {
   function startAttempt(upObj) {
     const stream = upObj.upRes;
     currentUp = stream;
+    activeUpStream = stream;
     decoder = new StringDecoder('utf8');
     states = new Map();
     buf = '';
@@ -939,12 +1142,14 @@ const server = http.createServer(async (req, res) => {
     stream.on('data', (chunk) => {
       if (attDone || finalDone) return;
       buf += decoder.write(chunk);
+      let start = 0;
       let idx;
-      while (!attDone && !finalDone && (idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx);
-        buf = buf.slice(idx + 1);
+      while (!attDone && !finalDone && (idx = buf.indexOf('\n', start)) >= 0) {
+        const line = buf.slice(start, idx);
+        start = idx + 1;
         handleLine(line);
       }
+      if (start > 0) buf = buf.slice(start);
     });
     stream.on('end', () => {
       if (attDone || finalDone) return;
@@ -982,9 +1187,6 @@ const server = http.createServer(async (req, res) => {
 
   startAttempt(up);
 
-  res.on('close', () => {
-    if (!res.writableEnded) { try { currentUp.destroy(); } catch (_) {} }
-  });
 });
 
 // 端口可能被上一个实例短暂占用（热切换时），重试几次而不是直接崩掉
@@ -1016,10 +1218,12 @@ function gracefulShutdown(signal) {
   shuttingDown = true;
   console.log(`[think-filter] ${signal}: 停止接收新请求，等待 ${activeRequests} 个在途请求结束...`);
   try { server.close(); } catch (_) {}
+  try { httpAgent.destroy(); } catch (_) {}
+  try { httpsAgent.destroy(); } catch (_) {}
   if (typeof server.closeIdleConnections === 'function') {
     try { server.closeIdleConnections(); } catch (_) {}
   }
-  const timeoutMs = parseInt(process.env.SHUTDOWN_TIMEOUT_MS || '60000', 10);
+  const timeoutMs = SHUTDOWN_TIMEOUT_MS;
   const timer = setTimeout(() => {
     console.log(`[think-filter] 等待 ${timeoutMs}ms 超时，仍有 ${activeRequests} 个请求未结束，强制退出`);
     process.exit(0);
